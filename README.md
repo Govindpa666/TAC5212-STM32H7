@@ -1,7 +1,8 @@
-# EASESCAN_PJCT
+# TAC5212 on STM32H7
 
-Firmware for an ABR (Auditory Brainstem Response) audio device built on an
-**STM32H757IIT6** (dual-core Cortex-M7 + Cortex-M4, LQFP176) on a custom PCB.
+Driving a **TI TAC5212** audio codec from an **STM32H757IIT6** (dual-core
+Cortex-M7 + Cortex-M4, LQFP176) on a custom PCB — firmware for an ABR
+(Auditory Brainstem Response) audio device.
 
 The M7 core does all the work; the M4 core is present but idle.
 
