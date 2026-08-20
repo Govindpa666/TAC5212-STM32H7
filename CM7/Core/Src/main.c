@@ -92,11 +92,11 @@ uint8_t reg_29_readback = 0xFF;
  * fixed value, so an address-line fault (two addresses aliasing to the same
  * cell) shows up as a mismatch too, not just a stuck data bit. The second,
  * bit-inverted pass catches any stuck-at bit that might coincidentally match
- * the first pattern. Call once at boot, after MX_FMC_Init(). Exercises the
- * whole 2MB range, so it does take a moment (a few hundred ms) - fine for a
- * one-time bring-up check, but pull this out (or gate it behind a flag) once
- * the SRAM is confirmed working, since it overwrites any existing contents
- * and adds boot time. */
+ * the first pattern. Called once at boot, after MX_FMC_Init(). Exercises the
+ * whole 2MB range, so it costs a few hundred ms of boot time and destroys
+ * whatever was in SRAM - both harmless here, since the SRAM is only ever
+ * used as a scratch staging buffer while copying the stimulus file from SD
+ * card to QSPI flash, and that copy happens after this runs. */
 #define SRAM_BASE_ADDR   ((volatile uint16_t *)0x60000000UL)
 #define SRAM_WORD_COUNT  1048576UL  /* 1M x 16 = full 16Mbit */
 
@@ -152,18 +152,17 @@ static void sram_selftest(void)
     sram_test_done = 1;
 }
 
-/* One-time test: mount the SD card and read a file straight into external
- * SRAM starting at its base address. Must run AFTER sram_selftest(), since
- * that overwrites the whole chip with test patterns - this way the loaded
- * file is what's left in SRAM afterward. Change SD_LOAD_FILENAME to match
- * whatever file is actually on the card. Check sd_load_done/sd_load_passed
- * and the FRESULT variables in the debugger to see how far it got. */
-/* _USE_LFN is disabled (see ffconf.h), so FatFs only matches the literal
- * 8.3 short name - confirmed via the root directory listing that the
- * on-disk short name for this file is "TEST(1~4.WAV", not "TEST.WAV" or
- * "TEST(1).WAV" (the parenthesis in the long name apparently forces
- * Windows' tilde-mangling even though the base would otherwise fit in 8
- * characters unmangled). */
+/* Provisioning step: mount the SD card and read the stimulus file into
+ * external SRAM, which qspi_program_wav_file() then copies into QSPI flash.
+ * Runs only when the flash is empty (see main()), and must run AFTER
+ * sram_selftest(), which wipes the whole chip with test patterns.
+ * Progress/failure is visible via sd_load_done / sd_load_passed and the
+ * FRESULT globals below.
+ *
+ * NOTE: _USE_LFN is disabled in ffconf.h, so FatFs matches only the literal
+ * 8.3 short name - not the long filename you see on a PC. "test (1).wav"
+ * on the card is "TEST(1~4.WAV" here; check the actual short name if
+ * f_open() returns FR_NO_FILE for a file you can plainly see. */
 #define SD_LOAD_FILENAME  "TEST(1~4.WAV"
 
 FRESULT  sd_mount_result = FR_NOT_READY;
@@ -173,56 +172,6 @@ FSIZE_t  sd_file_size    = 0;
 UINT     sd_bytes_read   = 0;
 volatile uint8_t sd_load_done   = 0;
 volatile uint8_t sd_load_passed = 0;
-
-/* Isolated diagnostics for the two BSP-layer calls f_mount() makes
- * internally (BSP_SD_Init -> HAL_SD_ConfigWideBusOperation, then
- * BSP_SD_GetCardState) - lets us tell them apart in the debugger instead of
- * just seeing f_mount's single combined FR_NOT_READY result. */
-uint8_t sd_bsp_init_result       = 0xFF;
-uint8_t sd_bsp_cardstate_result  = 0xFF;
-GPIO_PinState sd_det_pin_raw     = GPIO_PIN_RESET;
-
-/* Isolated raw block-read test (bypasses FatFs entirely) - reads the boot
- * sector (LBA 0) directly via HAL_SD_ReadBlocks, to see the specific HAL
- * error code when f_mount's own read of that same sector fails. */
-static uint8_t sd_raw_read_buf[512];
-HAL_StatusTypeDef sd_raw_read_status = HAL_ERROR;
-uint32_t          sd_raw_read_errorcode = 0xFFFFFFFFU;
-
-uint16_t sd_sram_verify_words[8];
-
-/* Root directory listing diagnostic - f_open("test.wav") returned FR_NO_FILE
- * despite the user confirming that exact file, no subfolder, is on the
- * card. Lists what the card's filesystem actually sees in "/" so we can
- * tell a genuinely-missing file apart from e.g. the PC not having flushed
- * the write to the card before it was ejected. */
-#define SD_DIR_LIST_MAX  8
-FRESULT sd_diropen_result   = FR_NOT_READY;
-UINT    sd_dir_entry_count  = 0;
-char    sd_dir_names[SD_DIR_LIST_MAX][13];
-
-static void sd_list_root_dir(void)
-{
-    DIR dir;
-    FILINFO fno;
-
-    sd_diropen_result = f_opendir(&dir, "/");
-    if (sd_diropen_result != FR_OK) {
-        return;
-    }
-
-    for (;;) {
-        if (f_readdir(&dir, &fno) != FR_OK || fno.fname[0] == 0) {
-            break;
-        }
-        if (sd_dir_entry_count < SD_DIR_LIST_MAX) {
-            memcpy(sd_dir_names[sd_dir_entry_count], fno.fname, 13);
-        }
-        sd_dir_entry_count++;
-    }
-
-    f_closedir(&dir);
-}
 
 /* ---- WAV playback from the file loaded into SRAM by sd_load_file_to_sram()
  * above. Only 16-bit PCM mono/stereo is supported (the vast majority of WAV
@@ -244,9 +193,8 @@ typedef struct {
 WavInfo wav_info = {0};
 
 /* The external SRAM is a 16-bit-wide async memory - read it via 16-bit word
- * accesses (already proven correct via sd_sram_verify_words) and unpack
- * bytes/words ourselves rather than relying on raw uint8_t* dereferencing
- * of odd addresses working as expected on this bus. */
+ * accesses and unpack bytes/words ourselves rather than relying on raw
+ * uint8_t* dereferencing of odd addresses working as expected on this bus. */
 static inline uint8_t sram_read_u8(uint32_t byte_offset)
 {
     uint16_t word = SRAM_BASE_ADDR[byte_offset / 2U];
@@ -321,30 +269,20 @@ static void sd_load_file_to_sram(void)
     UINT bytes_to_read;
     uint32_t sram_capacity_bytes = SRAM_WORD_COUNT * 2U;
 
-    /* PD3 (SD_CARD_DET) reads LOW right after GPIO init even with a card
-     * seated, then settles HIGH within a couple seconds - confirmed on
-     * hardware (sd_det_pin_raw read 0 here, but the same pin read 1 several
-     * seconds after boot). Points to an RC debounce filter on the detect
-     * line that the STM32's weak internal pull-up takes a while to charge
-     * through. Give it time to settle before trusting it. */
+    /* Settling delay before touching the card. This runs only on a
+     * provisioning boot (flash empty), so the cost is irrelevant, and it
+     * gives the card time to finish its own power-up before we talk to it. */
     HAL_Delay(1000);
 
-    sd_det_pin_raw = HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_3);
-    sd_bsp_init_result = BSP_SD_Init();
-    if (sd_bsp_init_result == MSD_OK) {
-        sd_bsp_cardstate_result = BSP_SD_GetCardState();
-    }
-
-    sd_raw_read_status = HAL_SD_ReadBlocks(&hsd1, sd_raw_read_buf, 0, 1, 5000);
-    sd_raw_read_errorcode = HAL_SD_GetError(&hsd1);
+    /* f_mount(..., 1) would reach BSP_SD_Init() itself via disk_initialize;
+     * calling it explicitly first just keeps the failure point obvious. */
+    BSP_SD_Init();
 
     sd_mount_result = f_mount(&SDFatFS, SDPath, 1);
     if (sd_mount_result != FR_OK) {
         sd_load_done = 1;
         return;
     }
-
-    sd_list_root_dir();
 
     sd_open_result = f_open(&SDFile, SD_LOAD_FILENAME, FA_READ);
     if (sd_open_result != FR_OK) {
@@ -363,15 +301,6 @@ static void sd_load_file_to_sram(void)
 
     if (sd_load_passed) {
         wav_parse_header();
-    }
-
-    /* Debug-probe reads directly against 0x60000000 fail (CubeProgrammer's
-     * memory-read command needs an external loader for this range, same as
-     * the write path did) - copy the first few words into a normal-RAM
-     * global instead, which reads back fine. Should start with a WAV RIFF
-     * header: "RIFF"+size+"WAVE" as the first 12 bytes. */
-    for (uint32_t i = 0; i < 8U; i++) {
-        sd_sram_verify_words[i] = SRAM_BASE_ADDR[i];
     }
 
     sd_load_done = 1;
@@ -1008,10 +937,6 @@ HAL_StatusTypeDef qspi_program_write_status = HAL_ERROR;
 volatile uint8_t  qspi_program_done          = 0;
 volatile uint8_t  qspi_program_passed        = 0;
 volatile uint32_t qspi_program_bytes_written = 0;
-HAL_StatusTypeDef qspi_program_verify_status = HAL_ERROR;
-uint8_t qspi_program_verify_buf[16];
-uint32_t qspi_program_verify_errorcode = 0xFFFFFFFFU;
-uint32_t qspi_program_verify_hal_state = 0xFFFFFFFFU;
 
 static HAL_StatusTypeDef qspi_erase_block64k(uint32_t addr)
 {
@@ -1238,10 +1163,6 @@ volatile uint8_t qspi_mmap_verify_done   = 0;
 volatile uint8_t qspi_mmap_verify_passed = 0;
 uint8_t qspi_mmap_readback[QSPI_TEST_PATTERN_LEN];
 
-uint32_t qspi_hal_state_after_mmap = 0xFFFFFFFFU;
-uint32_t qspi_mmap_word0 = 0;
-uint32_t qspi_mmap_word1 = 0;
-
 /* The QUADSPI memory-mapped AHB interface does not handle single-byte
  * (uint8_t*) accesses correctly - confirmed on hardware: 32-bit-aligned
  * reads of the mapped region return correct data, but a byte-by-byte
@@ -1272,13 +1193,7 @@ static uint32_t qspi_mmap_read_u32le(uint32_t byte_offset)
 
 static void qspi_verify_memory_mapped(void)
 {
-    volatile uint32_t *mmap_word_ptr = (volatile uint32_t *)(0x90000000UL + QSPI_TEST_SECTOR_ADDR);
     uint32_t i;
-
-    qspi_hal_state_after_mmap = (uint32_t)HAL_QSPI_GetState(&hqspi);
-
-    qspi_mmap_word0 = mmap_word_ptr[0];
-    qspi_mmap_word1 = mmap_word_ptr[1];
 
     for (i = 0; i < QSPI_TEST_PATTERN_LEN; i++) {
         qspi_mmap_readback[i] = qspi_mmap_read_u8(QSPI_TEST_SECTOR_ADDR + i);
@@ -1558,14 +1473,6 @@ Error_Handler();
    * / qspi_program_write_status in the debugger. */
   if (qspi_test_passed && sd_load_passed && !qspi_flash_has_existing_wav) {
       qspi_program_wav_file();
-      /* Diagnostic: verify via indirect mode (already proven reliable by
-       * the self-test) what's really at flash address 0, before
-       * memory-mapped mode potentially masks/changes the picture. Must
-       * happen here - indirect commands stop working once memory-mapped
-       * mode is enabled further down. */
-      qspi_program_verify_status = qspi_read_data(QSPI_WAV_FLASH_ADDR, qspi_program_verify_buf, 16U);
-      qspi_program_verify_errorcode = HAL_QSPI_GetError(&hqspi);
-      qspi_program_verify_hal_state = (uint32_t)HAL_QSPI_GetState(&hqspi);
   }
 
   /* Enable memory-mapped XIP and verify it reads back the same pattern the
