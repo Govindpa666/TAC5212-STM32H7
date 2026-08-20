@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# Build artifacts
+#
+# NOTE: we deliberately do NOT ignore the Debug/ directories wholesale.
+# STM32CubeIDE generates its makefiles (subdir.mk, Makefile, sources.mk,
+# objects.mk, objects.list) *inside* Debug/, and in this project several of
+# them carry hand-applied patches that CubeIDE does not regenerate correctly
+# (see README "CubeMX/CubeIDE regeneration gotchas"). Losing them means
+# re-deriving those patches from scratch, so they are tracked on purpose.
+# Only the actual compiler/linker *output* is ignored below.
+# ---------------------------------------------------------------------------
+
+# Compiler / linker output
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.map
+*.bin
+*.hex
+*.srec
+*.s19
+
+# Disassembly dumps (e.g. EASESCAN_PJCT_CM7.list, ~2.3 MB) - but keep
+# objects.list, which is a linker *input* and is hand-patched in this project.
+*.list
+!objects.list
+
+# Build stdout capture
+*.size.stdout
+
+# ---------------------------------------------------------------------------
+# OS / editor cruft
+# ---------------------------------------------------------------------------
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+*~
+*.swp
+*.bak
